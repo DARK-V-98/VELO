@@ -1,0 +1,6 @@
+{
+  "name": "VeloStream",
+  "description": "High-speed multi-connection torrent and small-block segmented downloader with cloud-based caching for instant retrieval.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
