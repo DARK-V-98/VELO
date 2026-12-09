@@ -5,6 +5,7 @@ import {
   Database,
   Download,
   FileUp,
+  FolderOutput,
   Gauge,
   HardDriveDownload,
   Layers,
@@ -77,25 +78,173 @@ export default function App() {
   const [formError, setFormError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [mirrorDrafts, setMirrorDrafts] = useState<Record<string, string>>({});
+  const [autoSaveToPc, setAutoSaveToPc] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('velostream_auto_save') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [readyToSaveJob, setReadyToSaveJob] = useState<DownloadJobView | null>(null);
+  const [directStreamJob, setDirectStreamJob] = useState<DownloadJobView | null>(null);
+  const [savingFolderJobId, setSavingFolderJobId] = useState<string | null>(null);
+  const [savedToFolderMessage, setSavedToFolderMessage] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const configInitializedRef = useRef(false);
+  const prevStatusesRef = useRef<Map<string, DownloadJobView['status']> | null>(null);
+  const autoSavedIdsRef = useRef<Set<string>>(new Set());
+  const autoStreamedIdsRef = useRef<Set<string>>(new Set());
+  const autoSaveEnabledRef = useRef<boolean>(autoSaveToPc);
 
-  const applySnapshot = useCallback((next: AppSnapshot) => {
-    setSnapshot(next);
-    if (!configInitializedRef.current && next.config) {
-      configInitializedRef.current = true;
-      setConcurrency(next.config.defaultConcurrency);
-      setBlockSize(next.config.defaultBlockSize);
-      setStrategy(next.config.defaultStrategy ?? 'rarest');
-      setUseCloudCache(next.config.useCloudCache);
+  const supportsFilePicker =
+    typeof window !== 'undefined' &&
+    'showSaveFilePicker' in window &&
+    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+
+  useEffect(() => {
+    autoSaveEnabledRef.current = autoSaveToPc;
+    try {
+      localStorage.setItem('velostream_auto_save', autoSaveToPc ? 'true' : 'false');
+    } catch {
+      // Ignore
     }
-    setSelectedJobId((prev) => {
-      if (prev && next.jobs.some((j) => j.id === prev)) return prev;
-      return next.jobs[0]?.id ?? null;
-    });
+  }, [autoSaveToPc]);
+
+  const getJobSaveUrl = useCallback((job: DownloadJobView) => {
+    if (job.directStreamOnly) {
+      return `/api/jobs/${encodeURIComponent(job.id)}/stream-download`;
+    }
+    return job.files.length > 1
+      ? `/api/jobs/${encodeURIComponent(job.id)}/archive.tar`
+      : `/api/jobs/${encodeURIComponent(job.id)}/download`;
   }, []);
+
+  const triggerBrowserSave = useCallback(
+    (job: DownloadJobView) => {
+      const url = getJobSaveUrl(job);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = !job.directStreamOnly && job.files.length > 1 ? `${job.name}.tar` : job.name;
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    },
+    [getJobSaveUrl]
+  );
+
+  const handleChoosePcFolderSave = useCallback(
+    async (job: DownloadJobView) => {
+      const saveUrl = getJobSaveUrl(job);
+      const suggestedName = !job.directStreamOnly && job.files.length > 1 ? `${job.name}.tar` : job.name;
+      const pickerFn = (
+        window as unknown as {
+          showSaveFilePicker?: (opts: { suggestedName?: string }) => Promise<{
+            name: string;
+            createWritable: () => Promise<WritableStream<Uint8Array>>;
+          }>;
+        }
+      ).showSaveFilePicker;
+
+      if (!pickerFn) {
+        triggerBrowserSave(job);
+        return;
+      }
+
+      setSavingFolderJobId(job.id);
+      setFormError(null);
+      try {
+        const handle = await pickerFn({ suggestedName });
+        const res = await fetch(saveUrl);
+        if (!res.ok || !res.body) {
+          throw new Error('Download stream could not be opened from server.');
+        }
+        const writable = await handle.createWritable();
+        await res.body.pipeTo(writable);
+        setSavedToFolderMessage(`Saved "${handle.name}" to your selected PC folder.`);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        triggerBrowserSave(job);
+      } finally {
+        setSavingFolderJobId(null);
+      }
+    },
+    [getJobSaveUrl, triggerBrowserSave]
+  );
+
+  const applySnapshot = useCallback(
+    (next: AppSnapshot) => {
+      setSnapshot(next);
+      if (!configInitializedRef.current && next.config) {
+        configInitializedRef.current = true;
+        setConcurrency(next.config.defaultConcurrency);
+        setBlockSize(next.config.defaultBlockSize);
+        setStrategy(next.config.defaultStrategy ?? 'rarest');
+        setUseCloudCache(next.config.useCloudCache);
+      }
+
+      if (prevStatusesRef.current === null) {
+        // First load: record existing statuses so refreshing does not re-download old completed items
+        const initialMap = new Map<string, DownloadJobView['status']>();
+        for (const j of next.jobs) {
+          initialMap.set(j.id, j.status);
+        }
+        prevStatusesRef.current = initialMap;
+      } else {
+        const nextMap = new Map<string, DownloadJobView['status']>();
+        for (const j of next.jobs) {
+          const prevStatus = prevStatusesRef.current.get(j.id);
+          nextMap.set(j.id, j.status);
+
+          const isDirectReady = Boolean(j.directStreamOnly) && j.status === 'paused';
+          if (isDirectReady && prevStatus === 'probing') {
+            setDirectStreamJob(j);
+            if (autoSaveEnabledRef.current && !autoStreamedIdsRef.current.has(j.id)) {
+              autoStreamedIdsRef.current.add(j.id);
+              triggerBrowserSave(j);
+            }
+          }
+
+          const isDoneNow = j.status === 'completed' || j.status === 'cache_hit';
+          const transitionedFromActive =
+            prevStatus === 'probing' || prevStatus === 'downloading' || prevStatus === 'verifying';
+          const newlyAddedCacheHit = prevStatus === undefined && j.status === 'cache_hit';
+
+          if (isDoneNow && (transitionedFromActive || newlyAddedCacheHit)) {
+            setDirectStreamJob((prev) => (prev?.id === j.id ? null : prev));
+            setReadyToSaveJob(j);
+            setSavedToFolderMessage(null);
+            if (!j.directStreamOnly && autoSaveEnabledRef.current && !autoSavedIdsRef.current.has(j.id)) {
+              autoSavedIdsRef.current.add(j.id);
+              triggerBrowserSave(j);
+            }
+          }
+        }
+        prevStatusesRef.current = nextMap;
+      }
+
+      setDirectStreamJob((prev) => {
+        if (!prev) return null;
+        const matched = next.jobs.find((j) => j.id === prev.id);
+        return matched && matched.directStreamOnly && matched.status === 'paused' ? matched : null;
+      });
+
+      setReadyToSaveJob((prev) => {
+        if (!prev) return null;
+        return next.jobs.find((j) => j.id === prev.id) ?? null;
+      });
+
+      setSelectedJobId((prev) => {
+        if (prev && next.jobs.some((j) => j.id === prev)) return prev;
+        return next.jobs[0]?.id ?? null;
+      });
+    },
+    [triggerBrowserSave]
+  );
 
   useEffect(() => {
     let active = true;
@@ -674,7 +823,17 @@ export default function App() {
                           onChange={(e) => setUseCloudCache(e.target.checked)}
                           className="w-4 h-4 accent-blue-600"
                         />
-                        <span className="font-medium">Check Cloud Cache first for instant hit</span>
+                        <span className="font-medium">Check Cloud Cache first</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoSaveToPc}
+                          onChange={(e) => setAutoSaveToPc(e.target.checked)}
+                          className="w-4 h-4 accent-blue-600"
+                        />
+                        <span className="font-medium">Auto-save to PC when complete</span>
                       </label>
                     </div>
 
@@ -683,6 +842,148 @@ export default function App() {
                     </span>
                   </div>
                 </form>
+
+                {snapshot.runtimeInfo && (
+                  <div className="mt-3 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                    {snapshot.runtimeInfo.isCloudContainer ? (
+                      <>
+                        <span>
+                          Cloud preview temp cache:{' '}
+                          <strong className="font-mono text-slate-700">
+                            {formatBytes(snapshot.runtimeInfo.maxContainerStorageBytes ?? 0)}
+                          </strong>{' '}
+                          RAM limit — larger files (e.g. 6 GB+) automatically use{' '}
+                          <strong>Direct-to-PC Streaming</strong> straight to your computer without filling server RAM.
+                        </span>
+                        {snapshot.cacheStats.totalBytes > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleClearCache()}
+                            className="text-xs font-medium text-blue-700 hover:underline cursor-pointer whitespace-nowrap"
+                          >
+                            Clear Cloud Cache ({formatBytes(snapshot.cacheStats.totalBytes)})
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <span>
+                        Local PC mode — completed downloads save automatically in{' '}
+                        <span className="font-mono text-slate-700">{snapshot.runtimeInfo.localSaveDir}</span>
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {directStreamJob && directStreamJob.status === 'paused' && (
+                  <div className="mt-4 p-3.5 bg-blue-50 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-sm text-blue-950">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Zap className="w-4 h-4 shrink-0 text-blue-600" />
+                      <div className="min-w-0">
+                        <div className="truncate">
+                          Ready for Direct-to-PC Stream: <strong>{directStreamJob.name}</strong> (
+                          {formatBytes(directStreamJob.totalBytes)}) — streams via 48 MB rolling buffer straight to your PC without filling cloud RAM.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <a
+                        href={`/api/jobs/${encodeURIComponent(directStreamJob.id)}/stream-download`}
+                        download={directStreamJob.name}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Stream Straight to PC ({formatBytes(directStreamJob.totalBytes)})</span>
+                      </a>
+                      {supportsFilePicker && (
+                        <button
+                          type="button"
+                          disabled={savingFolderJobId === directStreamJob.id}
+                          onClick={() => void handleChoosePcFolderSave(directStreamJob)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-900 bg-white border border-blue-300 hover:bg-blue-100 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
+                        >
+                          <FolderOutput className="w-3.5 h-3.5" />
+                          <span>
+                            {savingFolderJobId === directStreamJob.id ? 'Streaming…' : 'Choose PC Folder…'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setDirectStreamJob(null)}
+                        className="text-blue-700 hover:text-blue-900 p-1 cursor-pointer"
+                        aria-label="Dismiss direct stream notice"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {readyToSaveJob && (readyToSaveJob.status === 'completed' || readyToSaveJob.status === 'cache_hit') && (
+                  <div className="mt-4 p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                      <div className="min-w-0">
+                        <div className="truncate">
+                          {savedToFolderMessage ? (
+                            <strong>{savedToFolderMessage}</strong>
+                          ) : readyToSaveJob.directStreamOnly ? (
+                            <>
+                              Direct stream completed: <strong>{readyToSaveJob.name}</strong> ({formatBytes(readyToSaveJob.totalBytes)}) was streamed directly to your PC Downloads.
+                            </>
+                          ) : snapshot.runtimeInfo?.isCloudContainer ? (
+                            <>
+                              Ready on server: <strong>{readyToSaveJob.name}</strong> ({formatBytes(readyToSaveJob.totalBytes)}) — browsers often block background auto-save inside preview tabs, so click <strong>Save to PC Now</strong> below.
+                            </>
+                          ) : (
+                            <>
+                              Completed <strong>{readyToSaveJob.name}</strong> — saved in{' '}
+                              <span className="font-mono text-xs">{snapshot.runtimeInfo?.localSaveDir ?? 'downloads/'}</span>.
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <a
+                        href={getJobSaveUrl(readyToSaveJob)}
+                        download={
+                          !readyToSaveJob.directStreamOnly && readyToSaveJob.files.length > 1
+                            ? `${readyToSaveJob.name}.tar`
+                            : readyToSaveJob.name
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{readyToSaveJob.directStreamOnly ? 'Stream Again' : 'Save to PC Now'}</span>
+                      </a>
+                      {supportsFilePicker && (
+                        <button
+                          type="button"
+                          disabled={savingFolderJobId === readyToSaveJob.id}
+                          onClick={() => void handleChoosePcFolderSave(readyToSaveJob)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
+                        >
+                          <FolderOutput className="w-3.5 h-3.5" />
+                          <span>
+                            {savingFolderJobId === readyToSaveJob.id ? 'Saving…' : 'Choose PC Folder…'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReadyToSaveJob(null);
+                          setSavedToFolderMessage(null);
+                        }}
+                        className="text-emerald-700 hover:text-emerald-900 p-1 cursor-pointer"
+                        aria-label="Dismiss save notice"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {formError && (
                   <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2.5 text-sm text-red-800">
@@ -911,7 +1212,13 @@ export default function App() {
                               </td>
 
                               <td className="py-3.5 px-4 whitespace-nowrap">
-                                <div className={`inline-flex items-center gap-1.5 text-xs font-medium ${st.colorClass}`}>
+                                <div
+                                  className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                                    job.directStreamOnly && job.status === 'paused'
+                                      ? 'text-blue-700'
+                                      : st.colorClass
+                                  }`}
+                                >
                                   {job.status === 'cache_hit' ? (
                                     <Cloud className="w-3.5 h-3.5" />
                                   ) : job.status === 'completed' ? (
@@ -921,7 +1228,9 @@ export default function App() {
                                   ) : (
                                     <Zap className="w-3.5 h-3.5" />
                                   )}
-                                  <span>{st.label}</span>
+                                  <span>
+                                    {job.directStreamOnly && job.status === 'paused' ? 'Direct Stream Ready' : st.label}
+                                  </span>
                                 </div>
                                 {job.cacheHit && job.cacheLookupMs !== null && (
                                   <div className="text-xs font-mono text-slate-500 mt-0.5">
@@ -1010,30 +1319,54 @@ export default function App() {
                                     </button>
                                   )}
 
-                                  {(job.status === 'paused' || job.status === 'error') && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleResume(job.id)}
-                                      className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
-                                      title="Resume download"
-                                      aria-label="Resume download"
-                                    >
-                                      <Play className="w-4 h-4" />
-                                    </button>
-                                  )}
+                                  {(job.status === 'paused' || job.status === 'error') &&
+                                    (job.directStreamOnly ? (
+                                      <a
+                                        href={`/api/jobs/${encodeURIComponent(job.id)}/stream-download`}
+                                        download={job.name}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md whitespace-nowrap"
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>Stream to PC</span>
+                                      </a>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleResume(job.id)}
+                                        className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
+                                        title="Resume download"
+                                        aria-label="Resume download"
+                                      >
+                                        <Play className="w-4 h-4" />
+                                      </button>
+                                    ))}
 
                                   {(job.status === 'completed' || job.status === 'cache_hit') && (
                                     <>
                                       <a
-                                        href={`/api/jobs/${encodeURIComponent(job.id)}/download`}
+                                        href={getJobSaveUrl(job)}
+                                        download={!job.directStreamOnly && job.files.length > 1 ? undefined : job.name}
                                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
                                       >
                                         <Download className="w-3.5 h-3.5" />
-                                        <span>Save</span>
+                                        <span>{job.directStreamOnly ? 'Stream Again' : 'Save'}</span>
                                       </a>
-                                      {job.files.length > 1 && (
+                                      {supportsFilePicker && (
+                                        <button
+                                          type="button"
+                                          disabled={savingFolderJobId === job.id}
+                                          onClick={() => void handleChoosePcFolderSave(job)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap cursor-pointer disabled:opacity-60"
+                                          title="Pick exact folder on your PC to save this file"
+                                        >
+                                          <FolderOutput className="w-3.5 h-3.5" />
+                                          <span>{savingFolderJobId === job.id ? 'Saving…' : 'Folder…'}</span>
+                                        </button>
+                                      )}
+                                      {!job.directStreamOnly && job.files.length > 1 && (
                                         <a
                                           href={`/api/jobs/${encodeURIComponent(job.id)}/archive.tar`}
+                                          download={`${job.name}.tar`}
                                           className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap"
                                           title="Download all selected files as a streamed .tar archive"
                                         >

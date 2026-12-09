@@ -159,23 +159,38 @@ export function BlockInspectorView({
               <span>Pause</span>
             </button>
           )}
-          {(selectedJob.status === 'paused' || selectedJob.status === 'error') && (
-            <button
-              type="button"
-              onClick={() => void onResume(selectedJob.id)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer whitespace-nowrap"
-            >
-              <Play className="w-3.5 h-3.5" />
-              <span>Resume</span>
-            </button>
-          )}
+          {(selectedJob.status === 'paused' || selectedJob.status === 'error') &&
+            (selectedJob.directStreamOnly ? (
+              <a
+                href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/stream-download`}
+                download={selectedJob.name}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Stream to PC</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void onResume(selectedJob.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Resume</span>
+              </button>
+            ))}
           {(selectedJob.status === 'completed' || selectedJob.status === 'cache_hit') && (
             <a
-              href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/download`}
+              href={
+                selectedJob.directStreamOnly
+                  ? `/api/jobs/${encodeURIComponent(selectedJob.id)}/stream-download`
+                  : `/api/jobs/${encodeURIComponent(selectedJob.id)}/download`
+              }
+              download={!selectedJob.directStreamOnly && selectedJob.files.length > 1 ? undefined : selectedJob.name}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download File</span>
+              <span>{selectedJob.directStreamOnly ? 'Stream Again' : 'Download File'}</span>
             </a>
           )}
         </div>
@@ -343,6 +358,7 @@ export function BlockInspectorView({
                 {(selectedJob.status === 'completed' || selectedJob.status === 'cache_hit') && (
                   <a
                     href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/archive.tar`}
+                    download={`${selectedJob.name}.tar`}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -416,6 +432,7 @@ export function BlockInspectorView({
                         {isReady && f.selected !== false ? (
                           <a
                             href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/files/${idx}/download`}
+                            download={f.path.split('/').pop() || f.path}
                             className="inline-flex items-center gap-1 text-blue-700 hover:underline font-sans font-medium"
                           >
                             <Download className="w-3.5 h-3.5" />

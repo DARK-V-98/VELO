@@ -232,16 +232,30 @@ async function bootstrap() {
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${file.size}`);
       res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(file.path, { start, end }).pipe(res);
+      const stream = fs.createReadStream(file.path, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
       return;
     }
 
     res.setHeader('Content-Length', String(file.size));
-    fs.createReadStream(file.path).pipe(res);
+    const stream = fs.createReadStream(file.path);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
   };
 
   // Stream completed or cached file to user's browser (supports HTTP 206 multi-range downloaders)
   app.get('/api/jobs/:id/download', (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const file = engine.getJobDownloadFile(req.params.id);
     if (!file) {
       res.status(404).json({ error: 'File is not ready or no longer cached.' });
@@ -250,7 +264,16 @@ async function bootstrap() {
     streamFileWithRanges(req, res, file);
   });
 
+  // Zero-disk sliding-window direct-to-PC multi-connection stream (supports 6 GB+ files inside 4 GB cloud containers)
+  app.get('/api/jobs/:id/stream-download', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    await engine.streamJobDirectToResponse(req.params.id, req, res);
+  });
+
   app.get('/api/jobs/:id/files/:fileIndex/download', (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const fileIndex = Number.parseInt(req.params.fileIndex, 10);
     if (Number.isNaN(fileIndex)) {
       res.status(400).json({ error: 'Invalid file index.' });
@@ -266,6 +289,8 @@ async function bootstrap() {
 
   // Stream multi-file torrent payload as an uncompressed POSIX ustar .tar without temp disk copies
   app.get('/api/jobs/:id/archive.tar', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const manifest = engine.getJobTarEntries(req.params.id);
     if (!manifest) {
       res.status(404).json({ error: 'No completed files available for archive export.' });

@@ -696,6 +696,7 @@ export async function runBitTorrentSwarm(params: {
   concurrency: number;
   strategy?: 'rarest' | 'sequential';
   getStrategy?: () => 'rarest' | 'sequential';
+  getMaxAllowedPiece?: () => number;
   signal: AbortSignal;
   hooks: SwarmEngineHooks;
 }): Promise<void> {
@@ -711,6 +712,7 @@ export async function runBitTorrentSwarm(params: {
     concurrency,
     strategy = 'rarest',
     getStrategy,
+    getMaxAllowedPiece,
     signal,
     hooks,
   } = params;
@@ -762,7 +764,9 @@ export async function runBitTorrentSwarm(params: {
   const applyStrategyOrdering = () => {
     const strat = currentStrategy();
     lastStrategyApplied = strat;
-    if (strat === 'sequential') {
+    if (getMaxAllowedPiece) {
+      orderedPieceIndices = Array.from(pieces.keys()).sort((a, b) => a - b);
+    } else if (strat === 'sequential') {
       const lastIdx = numPieces - 1;
       orderedPieceIndices = Array.from(pieces.keys()).sort((a, b) => {
         if (a === 0) return -1;
@@ -990,9 +994,12 @@ export async function runBitTorrentSwarm(params: {
       const endgame = pieces.size <= Math.max(4, Math.ceil(numPieces * 0.05));
       const pendingFrames: Buffer[] = [];
 
+      const maxAllowed = getMaxAllowedPiece ? getMaxAllowedPiece() : Infinity;
+
       // Step 1: Finish active partial pieces first (with 2s straggler stealing)
       for (const idx of partialPieces) {
         if (conn.inFlight.size >= conn.pipelineDepth) break;
+        if (idx > maxAllowed) continue;
         const piece = pieces.get(idx);
         if (!piece) {
           partialPieces.delete(idx);
@@ -1007,6 +1014,10 @@ export async function runBitTorrentSwarm(params: {
       for (let i = 0; i < orderedPieceIndices.length; i++) {
         if (conn.inFlight.size >= conn.pipelineDepth) break;
         const idx = orderedPieceIndices[i];
+        if (idx > maxAllowed) {
+          if (getMaxAllowedPiece) break;
+          continue;
+        }
         if (partialPieces.has(idx)) continue;
         const piece = pieces.get(idx);
         if (!piece || completedPieces.has(idx)) continue;

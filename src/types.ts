@@ -83,6 +83,7 @@ export interface DownloadJobView {
   verifiedPieces: number;
   totalPieces: number;
   rangeSupported: boolean;
+  directStreamOnly?: boolean;
   errorMessage: string | null;
   statusNote: string | null;
   createdAt: number;
@@ -136,9 +137,17 @@ export interface SampleSource {
   approxSizeLabel: string;
 }
 
+export interface RuntimeEnvironmentInfo {
+  isCloudContainer: boolean;
+  maxContainerStorageBytes: number | null;
+  localSaveDir: string;
+}
+
 export interface AppSnapshot {
   jobs: DownloadJobView[];
   cache: CacheEntry[];
   cacheStats: CacheStats;
   config: EngineConfig;
+  runtimeInfo?: RuntimeEnvironmentInfo;
 }
+

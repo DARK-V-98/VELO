@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AppSnapshot,
@@ -15,6 +16,7 @@ import type {
   EngineConfig,
   JobSourceType,
   PieceStrategy,
+  RuntimeEnvironmentInfo,
   SampleSource,
   TorrentFileEntry,
   WorkerLane,
@@ -24,17 +26,59 @@ import {
   fetchMagnetMetadataFromPeers,
   runBitTorrentSwarm,
 } from './bittorrent.ts';
-import { resolveConfinedCachePath, validateOutboundUrl } from './security.ts';
+import {
+  resolveConfinedCachePath,
+  resolveConfinedRelativePath,
+  sanitizeDownloadFilename,
+  validateOutboundUrl,
+} from './security.ts';
 import { sha1Pool } from './sha1Pool.ts';
 import { parseInfoDictBuffer, parseMagnetUri, parseTorrentBuffer } from './torrent.ts';
 
 const CACHE_DIR = path.resolve(process.cwd(), '.cloud-cache');
+const DOWNLOADS_DIR = path.resolve(process.cwd(), 'downloads');
+const HOST_USER_DOWNLOADS = path.join(os.homedir(), 'Downloads');
+const HAS_HOST_DOWNLOADS = (() => {
+  try {
+    return fs.existsSync(HOST_USER_DOWNLOADS) && fs.statSync(HOST_USER_DOWNLOADS).isDirectory();
+  } catch {
+    return false;
+  }
+})();
+const USER_DOWNLOADS_SUBDIR = HAS_HOST_DOWNLOADS ? path.join(HOST_USER_DOWNLOADS, 'VeloStream') : null;
 const INDEX_PATH = path.resolve(CACHE_DIR, 'index.json');
 const JOBS_PATH = path.resolve(CACHE_DIR, 'jobs.json');
 const MAX_ALLOWED_FILE_BYTES = 450 * 1024 * 1024 * 1024; // 450 GB ceiling, governed by statfs
 const MAX_VISUAL_BLOCKS = 400;
 const MAX_REDIRECTS = 5;
 const MAX_INDEXED_PIECE_HASHES = 25000;
+
+function detectContainerMemoryStorageLimit(): number | null {
+  if (os.platform() !== 'linux' || HAS_HOST_DOWNLOADS) return null;
+  const candidates = ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'];
+  for (const p of candidates) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8').trim();
+      if (raw && raw !== 'max') {
+        const bytes = Number.parseInt(raw, 10);
+        if (Number.isFinite(bytes) && bytes > 512 * 1024 * 1024 && bytes < 32 * 1024 * 1024 * 1024) {
+          // Leave ~1.2 GB headroom for Node/Vite/Chromium OS processes inside RAM-backed cloud containers
+          return Math.max(256 * 1024 * 1024, bytes - 1200 * 1024 * 1024);
+        }
+      }
+    } catch {
+      // Ignore missing cgroup path
+    }
+  }
+  return null;
+}
+
+const CLOUD_CONTAINER_SAFE_BYTES = detectContainerMemoryStorageLimit();
+const RUNTIME_ENV_INFO: RuntimeEnvironmentInfo = {
+  isCloudContainer: CLOUD_CONTAINER_SAFE_BYTES !== null,
+  maxContainerStorageBytes: CLOUD_CONTAINER_SAFE_BYTES,
+  localSaveDir: USER_DOWNLOADS_SUBDIR || DOWNLOADS_DIR,
+};
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 96, keepAliveMsecs: 15000 });
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 96, keepAliveMsecs: 15000 });
@@ -111,12 +155,14 @@ interface PersistedJobRecord {
   totalPieces: number;
   completedPieces: number[];
   rangeSupported: boolean;
+  directStreamOnly?: boolean;
   errorMessage: string | null;
   statusNote: string | null;
   createdAt: number;
   completedAt: number | null;
   finalPath: string | null;
   partPath: string | null;
+  httpResumeOffset?: number;
 }
 
 interface InternalWorker extends WorkerLane {
@@ -161,6 +207,7 @@ interface InternalJob {
   totalPieces: number;
   completedPieces: Set<number>;
   rangeSupported: boolean;
+  directStreamOnly: boolean;
   errorMessage: string | null;
   statusNote: string | null;
   createdAt: number;
@@ -174,6 +221,7 @@ interface InternalJob {
   partPath: string | null;
   finalPath: string | null;
   activeUrl: string | null;
+  httpResumeOffset: number;
 }
 
 interface HttpResponseMeta {
@@ -183,11 +231,40 @@ interface HttpResponseMeta {
   acceptRanges: boolean;
 }
 
-async function ensureDiskHeadroom(requiredBytes: number): Promise<void> {
+async function getDirectoryUsedBytes(dir: string, excludePrefix?: string): Promise<number> {
+  try {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    let total = 0;
+    for (const e of entries) {
+      if (excludePrefix && e.name.startsWith(excludePrefix)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isFile()) {
+        const st = await fsp.stat(full);
+        total += st.size;
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+async function ensureDiskHeadroom(requiredBytes: number, existingCacheKey?: string): Promise<void> {
   if (requiredBytes > MAX_ALLOWED_FILE_BYTES) {
     throw new Error(
       `Selected payload (${(requiredBytes / (1024 * 1024 * 1024)).toFixed(2)} GB) exceeds the 450 GB ceiling.`
     );
+  }
+  if (CLOUD_CONTAINER_SAFE_BYTES !== null) {
+    const usedCache = await getDirectoryUsedBytes(CACHE_DIR, existingCacheKey);
+    const remainingContainer = Math.max(0, CLOUD_CONTAINER_SAFE_BYTES - usedCache);
+    if (requiredBytes > remainingContainer) {
+      const gbReq = (requiredBytes / (1024 * 1024 * 1024)).toFixed(2);
+      const gbAvail = (remainingContainer / (1024 * 1024 * 1024)).toFixed(2);
+      throw new Error(
+        `Cloud preview container only has ${gbAvail} GB RAM-backed temp storage left (cannot hold ${gbReq} GB without crashing mid-download). Run locally with Start VeloStream.bat / start-velostream.sh to download directly to your PC drive.`
+      );
+    }
   }
   try {
     const stat = await fsp.statfs(CACHE_DIR);
@@ -569,6 +646,7 @@ export class DownloadEngine extends EventEmitter {
 
   async init(): Promise<void> {
     await fsp.mkdir(CACHE_DIR, { recursive: true });
+    await fsp.mkdir(DOWNLOADS_DIR, { recursive: true });
     try {
       const raw = await fsp.readFile(INDEX_PATH, 'utf8');
       const parsed = JSON.parse(raw) as {
@@ -665,10 +743,13 @@ export class DownloadEngine extends EventEmitter {
             totalPieces: rec.totalPieces ?? 0,
             completedPieces: new Set<number>(rec.completedPieces ?? []),
             rangeSupported: rec.rangeSupported ?? true,
+            directStreamOnly: rec.directStreamOnly ?? false,
             errorMessage: rec.errorMessage,
             statusNote:
               restoredStatus === 'paused'
-                ? 'Restored from saved queue — click Resume to continue'
+                ? rec.directStreamOnly
+                  ? 'Ready for Direct-to-PC Stream — click Stream to PC to download directly'
+                  : 'Restored from saved queue — click Resume to continue'
                 : rec.statusNote,
             createdAt: rec.createdAt,
             startedAt: rec.createdAt,
@@ -698,7 +779,16 @@ export class DownloadEngine extends EventEmitter {
             partPath: rec.partPath,
             finalPath: rec.finalPath,
             activeUrl: null,
+            httpResumeOffset: rec.httpResumeOffset ?? 0,
           };
+          if (job.httpResumeOffset > 0 && restoredStatus === 'paused') {
+            for (const b of job.blocks) {
+              if (b.end < job.httpResumeOffset) {
+                b.status = 'completed';
+                b.bytesDone = b.size;
+              }
+            }
+          }
           this.jobs.set(job.id, job);
         }
       }
@@ -773,12 +863,14 @@ export class DownloadEngine extends EventEmitter {
       totalPieces: j.totalPieces,
       completedPieces: Array.from(j.completedPieces),
       rangeSupported: j.rangeSupported,
+      directStreamOnly: j.directStreamOnly,
       errorMessage: j.errorMessage,
       statusNote: j.statusNote,
       createdAt: j.createdAt,
       completedAt: j.completedAt,
       finalPath: j.finalPath,
       partPath: j.partPath,
+      httpResumeOffset: j.httpResumeOffset,
     }));
     const tmpPath = `${JOBS_PATH}.tmp`;
     await fsp.writeFile(tmpPath, JSON.stringify(records), 'utf8');
@@ -903,6 +995,7 @@ export class DownloadEngine extends EventEmitter {
       cache,
       cacheStats: this.getCacheStats(),
       config: this.getConfig(),
+      runtimeInfo: RUNTIME_ENV_INFO,
     };
   }
 
@@ -941,6 +1034,7 @@ export class DownloadEngine extends EventEmitter {
       verifiedPieces: job.verifiedPieces,
       totalPieces: job.totalPieces,
       rangeSupported: job.rangeSupported,
+      directStreamOnly: job.directStreamOnly,
       errorMessage: job.errorMessage,
       statusNote: job.statusNote,
       createdAt: job.createdAt,
@@ -1127,6 +1221,7 @@ export class DownloadEngine extends EventEmitter {
       totalPieces: params.pieceHashes.length,
       completedPieces: new Set<number>(),
       rangeSupported: true,
+      directStreamOnly: false,
       errorMessage: null,
       statusNote: null,
       createdAt: now,
@@ -1149,6 +1244,7 @@ export class DownloadEngine extends EventEmitter {
       partPath: null,
       finalPath: null,
       activeUrl: null,
+      httpResumeOffset: 0,
     };
 
     this.jobs.set(id, job);
@@ -1177,6 +1273,7 @@ export class DownloadEngine extends EventEmitter {
             job.cacheLookupMs = lookupMs;
             job.completedAt = Date.now();
             job.finalPath = cachedPath;
+            await this.exportJobToDownloadsDir(job, false);
             job.peakSpeedBps = cached.originalPeakBps;
             job.verifiedPieces = job.totalPieces;
             job.totalBlocksExact = Math.max(1, Math.ceil(cached.totalBytes / params.blockSize));
@@ -1207,6 +1304,7 @@ export class DownloadEngine extends EventEmitter {
               job.cacheLookupMs = lookupMs;
               job.completedAt = Date.now();
               job.finalPath = manifestPath;
+              await this.exportJobToDownloadsDir(job, true);
               job.peakSpeedBps = cached.originalPeakBps;
               job.verifiedPieces = job.totalPieces;
               job.totalBlocksExact = Math.max(1, Math.ceil(cached.totalBytes / params.blockSize));
@@ -1354,6 +1452,34 @@ export class DownloadEngine extends EventEmitter {
     return run;
   }
 
+  private async trySwitchToDirectStreamMode(job: InternalJob, requiredBytes: number): Promise<boolean> {
+    if (CLOUD_CONTAINER_SAFE_BYTES === null) return false;
+    const usedCache = await getDirectoryUsedBytes(CACHE_DIR, job.cacheKey);
+    const remainingContainer = Math.max(0, CLOUD_CONTAINER_SAFE_BYTES - usedCache);
+    if (requiredBytes <= remainingContainer) return false;
+
+    const selectedFiles = job.files.filter((f) => f.selected !== false);
+    const canStreamDirectly = job.sourceType === 'url' || selectedFiles.length <= 1;
+    if (!canStreamDirectly) return false;
+
+    const gbReq = (requiredBytes / (1024 * 1024 * 1024)).toFixed(2);
+    job.directStreamOnly = true;
+    job.status = 'paused';
+    job.errorMessage = null;
+    job.speedBps = 0;
+    job.etaSeconds = null;
+    job.downloadedBytes = 0;
+    job.completedBlocksExact = 0;
+    job.totalBlocksExact = Math.max(1, Math.ceil((job.selectedBytes || job.totalBytes) / job.blockSize));
+    if (job.blocks.length === 0 && job.totalBytes > 0) {
+      job.blocks = this.buildVisualBlocks(job.totalBytes, job.blockSize, 'pending');
+    }
+    job.statusNote = `Direct-to-PC Stream Ready (${gbReq} GB — streams via 48 MB sliding window without filling cloud RAM)`;
+    this.schedulePersistJobs();
+    this.emit('update', this.getSnapshot());
+    return true;
+  }
+
   /**
    * Hybrid Engine: Races HTTP WebSeed byte-range blocks concurrently against BitTorrent TCP Swarm Peers
    * on the exact same shared piece pool!
@@ -1363,13 +1489,16 @@ export class DownloadEngine extends EventEmitter {
     primaryMeta: HttpResponseMeta,
     controller: AbortController
   ): Promise<void> {
-    await ensureDiskHeadroom(primaryMeta.contentLength);
-
     job.activeUrl = primaryMeta.finalUrl;
     job.totalBytes = primaryMeta.contentLength;
     job.selectedBytes = primaryMeta.contentLength;
     job.rangeSupported = primaryMeta.acceptRanges;
     job.totalBlocksExact = Math.max(1, Math.ceil(job.totalBytes / 16384));
+
+    if (await this.trySwitchToDirectStreamMode(job, primaryMeta.contentLength)) {
+      return;
+    }
+    await ensureDiskHeadroom(primaryMeta.contentLength, job.cacheKey);
 
     if (job.blocks.length === 0) {
       job.blocks = this.buildVisualBlocks(job.totalBytes, job.blockSize, 'pending');
@@ -1527,8 +1656,6 @@ export class DownloadEngine extends EventEmitter {
     probedMeta: HttpResponseMeta,
     controller: AbortController
   ): Promise<void> {
-    await ensureDiskHeadroom(probedMeta.contentLength);
-
     job.activeUrl = probedMeta.finalUrl;
     job.totalBytes = probedMeta.contentLength;
     job.selectedBytes = probedMeta.contentLength;
@@ -1539,6 +1666,11 @@ export class DownloadEngine extends EventEmitter {
       job.concurrency = 1;
       job.workers = job.workers.slice(0, 1);
     }
+
+    if (await this.trySwitchToDirectStreamMode(job, probedMeta.contentLength)) {
+      return;
+    }
+    await ensureDiskHeadroom(probedMeta.contentLength, job.cacheKey);
 
     if (job.blocks.length === 0) {
       job.blocks = this.buildVisualBlocks(job.totalBytes, job.blockSize, 'pending');
@@ -1552,19 +1684,16 @@ export class DownloadEngine extends EventEmitter {
     let fh: fsp.FileHandle;
     let resumeOffset = 0;
     const hasExistingPart = fs.existsSync(partPath) && fs.statSync(partPath).size === job.totalBytes;
-    if (hasExistingPart && job.blocks.some((b) => b.status === 'completed')) {
+    if (hasExistingPart && job.httpResumeOffset > 0) {
       fh = await fsp.open(partPath, 'r+');
-      // Skip only the contiguous completed byte prefix so progress remains monotonic
-      for (const b of job.blocks) {
-        if (b.status === 'completed') {
-          resumeOffset = Math.min(job.totalBytes, b.end + 1);
-        } else {
-          break;
-        }
-      }
+      resumeOffset = Math.min(job.totalBytes, Math.max(0, job.httpResumeOffset));
+      job.httpResumeOffset = resumeOffset;
       job.downloadedBytes = resumeOffset;
       for (const b of job.blocks) {
-        if (b.start >= resumeOffset && b.status !== 'completed') {
+        if (b.end < resumeOffset) {
+          b.status = 'completed';
+          b.bytesDone = b.size;
+        } else {
           b.status = 'pending';
           b.bytesDone = 0;
         }
@@ -1572,6 +1701,7 @@ export class DownloadEngine extends EventEmitter {
     } else {
       fh = await fsp.open(partPath, 'w+');
       await fh.truncate(job.totalBytes);
+      job.httpResumeOffset = 0;
       job.downloadedBytes = 0;
     }
 
@@ -1774,7 +1904,10 @@ export class DownloadEngine extends EventEmitter {
 
     const selectedBytes = selectedFiles.reduce((acc, f) => acc + f.length, 0);
     job.selectedBytes = selectedBytes;
-    await ensureDiskHeadroom(selectedBytes);
+    if (await this.trySwitchToDirectStreamMode(job, selectedBytes)) {
+      return;
+    }
+    await ensureDiskHeadroom(selectedBytes, job.cacheKey);
 
     const numPieces = job.pieceHashes.length || Math.ceil(job.totalBytes / job.pieceLength);
     const requiredPieces = new Set<number>();
@@ -2012,6 +2145,8 @@ export class DownloadEngine extends EventEmitter {
       activeConnections: 0,
     });
 
+    const exportedPath = await this.exportJobToDownloadsDir(job, isMultiFile);
+
     const entry: CacheEntry = {
       key: job.cacheKey,
       name: job.name,
@@ -2029,18 +2164,21 @@ export class DownloadEngine extends EventEmitter {
       lastAccessedAt: Date.now(),
     };
 
-    if (!isMultiFile || effectiveBytes <= this.config.maxCacheBytes) {
+    if (effectiveBytes <= this.config.maxCacheBytes) {
       this.cacheIndex.set(entry.key, entry);
-      await this.evictCacheIfNeeded();
+      await this.evictCacheIfNeeded(entry.key);
     }
     await this.persistIndex();
 
     job.status = 'completed';
+    job.httpResumeOffset = effectiveBytes;
     job.completedBlocksExact = job.totalBlocksExact;
     job.speedBps = 0;
     job.etaSeconds = 0;
     job.completedAt = Date.now();
-    job.statusNote = 'Completed & verified in Cloud Cache';
+    job.statusNote = exportedPath
+      ? `Saved locally in ${USER_DOWNLOADS_SUBDIR ? 'Downloads/VeloStream' : 'downloads'}/${sanitizeDownloadFilename(job.name)}`
+      : 'Completed & verified in Cloud Cache';
     for (const w of job.workers) {
       w.status = 'idle';
       w.currentBlock = null;
@@ -2049,6 +2187,53 @@ export class DownloadEngine extends EventEmitter {
 
     await this.persistJobsNow();
     this.emit('update', this.getSnapshot());
+  }
+
+  private async linkOrCopyFile(srcPath: string, destPath: string): Promise<void> {
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    try {
+      await fsp.unlink(destPath);
+    } catch {
+      // Destination does not exist yet
+    }
+    try {
+      // Instant 0-extra-byte hardlink so Cloud Cache eviction never deletes the user's downloaded file
+      await fsp.link(srcPath, destPath);
+    } catch {
+      await fsp.copyFile(srcPath, destPath);
+    }
+  }
+
+  private async exportJobToDownloadsDir(job: InternalJob, isMultiFile: boolean): Promise<string | null> {
+    const targetDirs = USER_DOWNLOADS_SUBDIR ? [DOWNLOADS_DIR, USER_DOWNLOADS_SUBDIR] : [DOWNLOADS_DIR];
+    let primarySaved: string | null = null;
+    for (const baseDir of targetDirs) {
+      try {
+        await fsp.mkdir(baseDir, { recursive: true });
+        if (!isMultiFile && job.files.length <= 1) {
+          const srcPath = job.finalPath || resolveConfinedCachePath(CACHE_DIR, job.cacheKey, '.bin');
+          if (!fs.existsSync(srcPath)) continue;
+          const safeName = sanitizeDownloadFilename(job.name);
+          const destPath = resolveConfinedRelativePath(baseDir, safeName);
+          await this.linkOrCopyFile(srcPath, destPath);
+          primarySaved = destPath;
+        } else {
+          const folderName = sanitizeDownloadFilename(job.name);
+          for (let i = 0; i < job.files.length; i++) {
+            const f = job.files[i];
+            if (f.selected === false) continue;
+            const srcPath = resolveConfinedCachePath(CACHE_DIR, `${job.cacheKey}_f${i}`, '.bin');
+            if (!fs.existsSync(srcPath)) continue;
+            const destPath = resolveConfinedRelativePath(baseDir, `${folderName}/${f.path}`);
+            await this.linkOrCopyFile(srcPath, destPath);
+            primarySaved = destPath;
+          }
+        }
+      } catch {
+        // Ignore cross-directory export error and continue
+      }
+    }
+    return primarySaved;
   }
 
   private async executeMultiConnectionBlocks(
@@ -2204,6 +2389,13 @@ export class DownloadEngine extends EventEmitter {
             if (!range.completed) {
               range.completed = true;
               activeRanges.delete(range.id);
+              let minActiveStart = nextOffset;
+              for (const r of activeRanges.values()) {
+                if (r.start < minActiveStart) minActiveStart = r.start;
+              }
+              if (minActiveStart > job.httpResumeOffset) {
+                job.httpResumeOffset = minActiveStart;
+              }
               if (claimed.hedged) {
                 job.downloadedBytes = Math.min(job.totalBytes, job.downloadedBytes + slice.length);
               }
@@ -2345,13 +2537,14 @@ export class DownloadEngine extends EventEmitter {
     }
   }
 
-  private async evictCacheIfNeeded(): Promise<void> {
+  private async evictCacheIfNeeded(protectedKey?: string): Promise<void> {
     let total = Array.from(this.cacheIndex.values()).reduce((acc, e) => acc + e.totalBytes, 0);
     if (total <= this.config.maxCacheBytes) return;
 
     const sorted = Array.from(this.cacheIndex.values()).sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
     for (const entry of sorted) {
       if (total <= this.config.maxCacheBytes) break;
+      if (protectedKey && entry.key === protectedKey) continue;
       try {
         const p = resolveConfinedCachePath(CACHE_DIR, entry.key, '.bin');
         await fsp.unlink(p);
@@ -2414,10 +2607,714 @@ export class DownloadEngine extends EventEmitter {
   async resumeJob(id: string): Promise<DownloadJobView | null> {
     const job = this.jobs.get(id);
     if (!job) return null;
+    if (job.directStreamOnly) {
+      job.statusNote = 'Click "Stream to PC" to save directly to your computer without filling server RAM.';
+      this.emit('update', this.getSnapshot());
+      return this.serializeJob(job);
+    }
     if (job.status === 'paused' || job.status === 'error') {
       void this.runJobPipeline(job);
     }
     return this.serializeJob(job);
+  }
+
+  async streamJobDirectToResponse(
+    id: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<void> {
+    const job = this.jobs.get(id);
+    if (!job) {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Job not found.' }));
+      return;
+    }
+
+    if (job.abortController) {
+      job.abortController.abort();
+    }
+    if (job.activeRunPromise) {
+      await job.activeRunPromise.catch(() => {});
+    }
+
+    const controller = new AbortController();
+    job.abortController = controller;
+    job.errorMessage = null;
+    job.speedBps = 0;
+
+    let clientClosed = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        controller.abort();
+      }
+    };
+    req.on('close', onClose);
+    res.on('close', onClose);
+
+    const run = (async () => {
+      try {
+        const candidateUrl = job.activeUrl || job.verifiedMirrors[0] || job.webSeeds[0];
+        const selectedFiles = job.files.filter((f) => f.selected !== false);
+        const canHttpStream = Boolean(candidateUrl) && (job.sourceType === 'url' || job.files.length <= 1);
+
+        if (canHttpStream && candidateUrl) {
+          if (job.totalBytes <= 0 || job.verifiedMirrors.length === 0) {
+            job.status = 'probing';
+            this.emit('update', this.getSnapshot());
+            const probed = await Promise.all(
+              job.webSeeds.map(async (u) => {
+                try {
+                  const m = await probeRemoteFile(u, controller.signal);
+                  return m.contentLength > 0 ? m : null;
+                } catch {
+                  return null;
+                }
+              })
+            );
+            const validMetas = probed.filter((m): m is HttpResponseMeta => m !== null);
+            const primary = validMetas[0];
+            if (!primary) {
+              throw new Error('Unable to reach upstream URL for direct streaming.');
+            }
+            job.activeUrl = primary.finalUrl;
+            job.totalBytes = primary.contentLength;
+            job.selectedBytes = primary.contentLength;
+            job.rangeSupported = primary.acceptRanges;
+            job.verifiedMirrors = validMetas
+              .filter((m) => m.contentLength === primary.contentLength && m.acceptRanges)
+              .map((m) => m.finalUrl);
+            if (job.verifiedMirrors.length === 0) {
+              job.verifiedMirrors = [primary.finalUrl];
+            }
+          }
+
+          if (controller.signal.aborted || clientClosed) return;
+
+          if (!job.rangeSupported) {
+            job.concurrency = 1;
+            job.workers = job.workers.slice(0, 1);
+          }
+
+          job.downloadedBytes = 0;
+          job.completedBlocksExact = 0;
+          job.totalBlocksExact = Math.max(1, Math.ceil(job.totalBytes / job.blockSize));
+          job.blocks = this.buildVisualBlocks(job.totalBytes, job.blockSize, 'pending');
+          job.status = 'downloading';
+          job.startedAt = Date.now();
+          job.statusNote = `Streaming direct to PC across ${job.concurrency} parallel connections (48 MB rolling buffer)`;
+
+          const safeName = sanitizeDownloadFilename(job.name);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+          if (job.totalBytes > 0) {
+            res.setHeader('Content-Length', String(job.totalBytes));
+          }
+          res.setHeader('Cache-Control', 'no-store');
+          if (typeof (res as { flushHeaders?: () => void }).flushHeaders === 'function') {
+            (res as { flushHeaders: () => void }).flushHeaders();
+          }
+
+          this.emit('update', this.getSnapshot());
+
+          if (job.rangeSupported && job.totalBytes > 0) {
+            await this.executeDirectHttpStream(job, res, controller.signal);
+          } else {
+            await this.executeDirectSingleHttpStream(job, res, controller.signal);
+          }
+
+          if (!controller.signal.aborted && !clientClosed) {
+            if (!res.writableEnded) res.end();
+            job.status = 'completed';
+            job.speedBps = 0;
+            job.etaSeconds = 0;
+            job.completedAt = Date.now();
+            job.completedBlocksExact = job.totalBlocksExact;
+            job.statusNote = 'Streamed straight to your PC Downloads (0 cloud storage used)';
+            for (const w of job.workers) {
+              w.status = 'idle';
+              w.currentBlock = null;
+              w.speedBps = 0;
+            }
+            this.schedulePersistJobs();
+            this.emit('update', this.getSnapshot());
+          }
+          return;
+        }
+
+        // Single-file (or 1 selected file) BitTorrent swarm sliding-window direct stream
+        if (job.sourceType === 'torrent' || job.sourceType === 'magnet') {
+          const peerId = Buffer.concat([Buffer.from('-VS1000-'), crypto.randomBytes(12)]);
+          let preDiscoveredPeers: Awaited<ReturnType<typeof discoverSwarmPeers>> | undefined;
+          if (job.totalBytes === 0 || job.pieceHashes.length === 0) {
+            job.status = 'probing';
+            this.emit('update', this.getSnapshot());
+            const peers = await discoverSwarmPeers(job.trackers, job.infoHash, peerId);
+            preDiscoveredPeers = peers;
+            job.swarmPeersFound = peers.length;
+            const rawInfo = await fetchMagnetMetadataFromPeers(peers, job.infoHash, peerId, controller.signal);
+            if (!rawInfo) throw new Error('Unable to retrieve magnet metadata for streaming.');
+            const meta = parseInfoDictBuffer(rawInfo);
+            job.name = meta.name;
+            job.totalBytes = meta.totalLength;
+            job.pieceLength = meta.pieceLength;
+            job.pieceHashes = meta.pieceHashes;
+            job.totalPieces = meta.pieceHashes.length;
+            job.files = meta.files;
+            job.selectedBytes = meta.totalLength;
+          }
+
+          const targetFile =
+            selectedFiles[0] ??
+            job.files[0] ?? {
+              index: 0,
+              path: job.name,
+              length: job.totalBytes,
+              offset: 0,
+              selected: true,
+              downloadedBytes: 0,
+            };
+
+          const targetStart = targetFile.offset;
+          const targetEnd = targetStart + targetFile.length;
+          const numPieces = job.pieceHashes.length || Math.ceil(job.totalBytes / job.pieceLength);
+          const startPiece = Math.floor(targetStart / job.pieceLength);
+          const endPiece = Math.floor(Math.max(targetStart, targetEnd - 1) / job.pieceLength);
+          const requiredPieces = new Set<number>();
+          for (let p = startPiece; p <= endPiece && p < numPieces; p++) {
+            requiredPieces.add(p);
+          }
+
+          job.downloadedBytes = 0;
+          job.completedBlocksExact = 0;
+          job.totalBlocksExact = Math.max(1, Math.ceil(targetFile.length / 16384));
+          job.blocks = this.buildVisualBlocks(job.totalBytes, job.blockSize, 'pending');
+          job.status = 'downloading';
+          job.startedAt = Date.now();
+          job.statusNote = 'Streaming verified BitTorrent pieces directly to PC (48 MB rolling window)';
+
+          const outName = sanitizeDownloadFilename(path.basename(targetFile.path) || job.name);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+          res.setHeader('Content-Length', String(targetFile.length));
+          res.setHeader('Cache-Control', 'no-store');
+          if (typeof (res as { flushHeaders?: () => void }).flushHeaders === 'function') {
+            (res as { flushHeaders: () => void }).flushHeaders();
+          }
+
+          this.emit('update', this.getSnapshot());
+
+          const windowPieces = Math.max(4, Math.floor((48 * 1024 * 1024) / Math.max(1, job.pieceLength)));
+          let cursorPiece = startPiece;
+          const readyPieces = new Map<number, Buffer>();
+          let flushChain = Promise.resolve();
+          const swarmCompleted = new Set<number>();
+
+          const writeWithBackpressure = async (buf: Buffer): Promise<void> => {
+            if (controller.signal.aborted || clientClosed || res.destroyed) return;
+            if (!res.write(buf)) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  res.off('drain', done);
+                  controller.signal.removeEventListener('abort', done);
+                  resolve();
+                };
+                res.once('drain', done);
+                controller.signal.addEventListener('abort', done, { once: true });
+              });
+            }
+          };
+
+          await runBitTorrentSwarm({
+            infoHashHex: job.infoHash,
+            totalLength: job.totalBytes,
+            pieceLength: job.pieceLength,
+            pieceHashes: job.pieceHashes,
+            requiredPieces,
+            completedPieces: swarmCompleted,
+            trackers: job.trackers,
+            initialPeers: preDiscoveredPeers,
+            concurrency: job.concurrency,
+            strategy: 'sequential',
+            getStrategy: () => 'sequential',
+            getMaxAllowedPiece: () => cursorPiece + windowPieces,
+            signal: controller.signal,
+            hooks: {
+              onPieceVerified: async (pieceIndex, data) => {
+                readyPieces.set(pieceIndex, data);
+                flushChain = flushChain.then(async () => {
+                  while (readyPieces.has(cursorPiece) && !controller.signal.aborted && !clientClosed) {
+                    const pData = readyPieces.get(cursorPiece)!;
+                    readyPieces.delete(cursorPiece);
+                    const pStart = cursorPiece * job.pieceLength;
+                    const pEnd = pStart + pData.length;
+                    const overlapStart = Math.max(pStart, targetStart);
+                    const overlapEnd = Math.min(pEnd, targetEnd);
+                    if (overlapStart < overlapEnd) {
+                      const slice = pData.subarray(overlapStart - pStart, overlapEnd - pStart);
+                      await writeWithBackpressure(slice);
+                      job.downloadedBytes = Math.min(targetFile.length, job.downloadedBytes + slice.length);
+                      job.completedBlocksExact = Math.min(
+                        job.totalBlocksExact,
+                        Math.round(job.downloadedBytes / 16384)
+                      );
+                      this.markVisualBlocks(job, overlapStart, overlapEnd, 'completed');
+                    }
+                    job.verifiedPieces += 1;
+                    cursorPiece++;
+                  }
+                });
+                await flushChain;
+              },
+              onStatsTick: (stats) => {
+                job.swarmPeersFound = stats.swarmPeersFound;
+                job.connectedPeers = stats.connectedPeers;
+                job.unchokedPeers = stats.unchokedPeers;
+                job.pexPeersDiscovered = stats.pexPeersDiscovered;
+                let aggBps = 0;
+                let laneSum = 0;
+                let fetchingCount = 0;
+                for (let i = 0; i < job.workers.length; i++) {
+                  const slot = stats.slots[i];
+                  const w = job.workers[i];
+                  if (slot) {
+                    w.status = slot.status;
+                    w.currentBlock = slot.currentPiece;
+                    w.speedBps = slot.speedBps;
+                    w.bytesTransferred = slot.bytesTransferred;
+                    w.blocksCompleted = slot.blocksCompleted;
+                    w.pipelineDepth = slot.pipelineDepth;
+                    if (slot.status === 'fetching') {
+                      aggBps += slot.speedBps;
+                      laneSum += slot.speedBps;
+                      fetchingCount++;
+                    }
+                  } else {
+                    w.status = 'idle';
+                    w.speedBps = 0;
+                  }
+                }
+                job.speedBps = Math.round(aggBps);
+                if (job.speedBps > job.peakSpeedBps) job.peakSpeedBps = job.speedBps;
+                if (fetchingCount > 0) {
+                  job.singleStreamBaselineBps = Math.round(laneSum / fetchingCount);
+                }
+              },
+            },
+          });
+
+          await flushChain;
+          readyPieces.clear();
+
+          if (!controller.signal.aborted && !clientClosed) {
+            if (!res.writableEnded) res.end();
+            job.status = 'completed';
+            job.speedBps = 0;
+            job.etaSeconds = 0;
+            job.completedAt = Date.now();
+            job.completedBlocksExact = job.totalBlocksExact;
+            job.statusNote = 'Streamed straight to your PC Downloads via BitTorrent (0 cloud storage used)';
+            for (const w of job.workers) {
+              w.status = 'idle';
+              w.currentBlock = null;
+              w.speedBps = 0;
+            }
+            this.schedulePersistJobs();
+            this.emit('update', this.getSnapshot());
+          }
+          return;
+        }
+
+        throw new Error('Selected job cannot be streamed directly.');
+      } catch (err) {
+        if (controller.signal.aborted || clientClosed) {
+          job.status = 'paused';
+          job.speedBps = 0;
+          job.statusNote = job.directStreamOnly
+            ? 'Direct stream cancelled — click Stream to PC to restart'
+            : 'Paused';
+          for (const w of job.workers) {
+            w.status = 'idle';
+            w.currentBlock = null;
+            w.speedBps = 0;
+          }
+          this.schedulePersistJobs();
+          this.emit('update', this.getSnapshot());
+        } else {
+          job.status = 'error';
+          job.speedBps = 0;
+          job.errorMessage = err instanceof Error ? err.message : 'Direct stream failed.';
+          for (const w of job.workers) {
+            w.status = 'idle';
+            w.currentBlock = null;
+            w.speedBps = 0;
+          }
+          this.schedulePersistJobs();
+          this.emit('update', this.getSnapshot());
+        }
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: job.errorMessage || 'Direct stream failed.' }));
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      } finally {
+        req.off('close', onClose);
+        res.off('close', onClose);
+      }
+    })().finally(() => {
+      if (job.activeRunPromise === run) job.activeRunPromise = null;
+    });
+    job.activeRunPromise = run;
+    return run;
+  }
+
+  private async executeDirectHttpStream(
+    job: InternalJob,
+    res: http.ServerResponse,
+    signal: AbortSignal
+  ): Promise<void> {
+    interface ActiveHttpRange {
+      id: number;
+      start: number;
+      end: number;
+      size: number;
+      startedAt: number;
+      completed: boolean;
+      controllers: Set<AbortController>;
+    }
+
+    const MAX_STREAM_WINDOW_BYTES = 48 * 1024 * 1024;
+    const batchAbort = new AbortController();
+    const onParentSignal = () => batchAbort.abort();
+    if (signal.aborted) batchAbort.abort();
+    else signal.addEventListener('abort', onParentSignal, { once: true });
+
+    let nextOffset = 0;
+    let flushOffset = 0;
+    let bufferedBytes = 0;
+    let rangeSeq = 0;
+    const activeRanges = new Map<number, ActiveHttpRange>();
+    const readyChunks = new Map<number, Buffer>();
+    const windowWaiters: Array<() => void> = [];
+    const mirrors =
+      job.verifiedMirrors.length > 0 ? job.verifiedMirrors : [job.activeUrl || job.webSeeds[0]].filter(Boolean);
+
+    const notifyWaiters = () => {
+      while (windowWaiters.length > 0) {
+        const w = windowWaiters.shift();
+        if (w) w();
+      }
+    };
+
+    const waitWindowOrAbort = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (batchAbort.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onDone = () => {
+          clearTimeout(timer);
+          batchAbort.signal.removeEventListener('abort', onDone);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const idx = windowWaiters.indexOf(onDone);
+          if (idx >= 0) windowWaiters.splice(idx, 1);
+          batchAbort.signal.removeEventListener('abort', onDone);
+          resolve();
+        }, ms);
+        windowWaiters.push(onDone);
+        batchAbort.signal.addEventListener('abort', onDone, { once: true });
+      });
+
+    let pumping = false;
+    let pumpPromise: Promise<void> | null = null;
+    const pumpFlush = async (): Promise<void> => {
+      if (pumping) return pumpPromise ?? Promise.resolve();
+      pumping = true;
+      pumpPromise = (async () => {
+        try {
+          while (readyChunks.has(flushOffset) && !batchAbort.signal.aborted && !res.destroyed) {
+            const buf = readyChunks.get(flushOffset)!;
+            readyChunks.delete(flushOffset);
+            bufferedBytes = Math.max(0, bufferedBytes - buf.length);
+            const start = flushOffset;
+            flushOffset += buf.length;
+            syncVisualRange(start, flushOffset - 1, 'completed', null);
+            notifyWaiters();
+            if (!res.write(buf)) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  res.off('drain', done);
+                  res.off('close', done);
+                  batchAbort.signal.removeEventListener('abort', done);
+                  resolve();
+                };
+                res.once('drain', done);
+                res.once('close', done);
+                batchAbort.signal.addEventListener('abort', done, { once: true });
+              });
+            }
+          }
+        } finally {
+          pumping = false;
+          pumpPromise = null;
+        }
+      })();
+      return pumpPromise;
+    };
+
+    const chooseChunkSize = (worker: InternalWorker): number => {
+      const base = Math.max(job.blockSize, 512 * 1024);
+      if (worker.speedBps > 6 * 1024 * 1024) return Math.min(2 * 1024 * 1024, base * 4);
+      if (worker.speedBps > 2 * 1024 * 1024) return Math.min(1024 * 1024, base * 2);
+      return Math.min(1024 * 1024, base);
+    };
+
+    const claimNextRange = async (
+      worker: InternalWorker
+    ): Promise<{ range: ActiveHttpRange; hedged: boolean } | null> => {
+      while (!batchAbort.signal.aborted) {
+        const windowFull =
+          nextOffset - flushOffset >= MAX_STREAM_WINDOW_BYTES || bufferedBytes >= MAX_STREAM_WINDOW_BYTES;
+
+        if (!windowFull && nextOffset < job.totalBytes) {
+          const size = Math.min(chooseChunkSize(worker), job.totalBytes - nextOffset);
+          const start = nextOffset;
+          const end = start + size - 1;
+          nextOffset += size;
+          const range: ActiveHttpRange = {
+            id: rangeSeq++,
+            start,
+            end,
+            size,
+            startedAt: Date.now(),
+            completed: false,
+            controllers: new Set(),
+          };
+          activeRanges.set(range.id, range);
+          return { range, hedged: false };
+        }
+
+        if (nextOffset >= job.totalBytes && activeRanges.size === 0) return null;
+
+        // Speculatively hedge head-of-line / slow tail ranges so the sliding window never stalls
+        const now = Date.now();
+        let candidate: ActiveHttpRange | null = null;
+        for (const r of activeRanges.values()) {
+          if (r.completed || r.controllers.size >= 2) continue;
+          const threshold = r.start === flushOffset ? 650 : 900;
+          if (now - r.startedAt > threshold) {
+            if (!candidate || r.start < candidate.start) candidate = r;
+          }
+        }
+        if (candidate) return { range: candidate, hedged: true };
+
+        worker.status = 'idle';
+        worker.currentBlock = null;
+        worker.speedBps = 0;
+        await waitWindowOrAbort(120);
+      }
+      return null;
+    };
+
+    const syncVisualRange = (start: number, end: number, status: BlockInfo['status'], workerId: number | null) => {
+      for (const vb of job.blocks) {
+        if (vb.end >= start && vb.start <= end) {
+          vb.status = status;
+          vb.workerId = workerId;
+          if (status === 'completed') vb.bytesDone = vb.size;
+        }
+      }
+    };
+
+    const runWorker = async (worker: InternalWorker): Promise<void> => {
+      worker.windowStart = Date.now();
+      worker.windowBytes = 0;
+
+      while (!batchAbort.signal.aborted) {
+        const claimed = await claimNextRange(worker);
+        if (!claimed) {
+          worker.status = 'idle';
+          worker.currentBlock = null;
+          worker.speedBps = 0;
+          return;
+        }
+
+        const { range } = claimed;
+        worker.status = 'fetching';
+        worker.currentBlock = range.id;
+        syncVisualRange(range.start, range.end, 'active', worker.id);
+
+        let success = false;
+        let lastErr: unknown;
+
+        for (let attempt = 0; attempt < 3 && !batchAbort.signal.aborted && !range.completed; attempt++) {
+          const mirrorUrl = mirrors[(range.id + attempt + worker.id) % mirrors.length];
+          const rangeAbort = new AbortController();
+          const onAbort = () => rangeAbort.abort();
+          batchAbort.signal.addEventListener('abort', onAbort, { once: true });
+          range.controllers.add(rangeAbort);
+
+          let streamedBytes = 0;
+          try {
+            const { statusCode, body } = await fetchRangeBody(
+              mirrorUrl,
+              { Range: `bytes=${range.start}-${range.end}` },
+              rangeAbort.signal,
+              (chunk) => {
+                if (range.completed || batchAbort.signal.aborted) return;
+                const counted = Math.min(chunk.length, Math.max(0, range.size - streamedBytes));
+                if (counted > 0) {
+                  streamedBytes += counted;
+                  worker.bytesTransferred += counted;
+                  worker.windowBytes += counted;
+                  if (!claimed.hedged) {
+                    job.downloadedBytes = Math.min(job.totalBytes, job.downloadedBytes + counted);
+                  }
+                }
+              }
+            );
+
+            if (range.completed) {
+              success = true;
+              break;
+            }
+            if (statusCode !== 206 && statusCode !== 200) {
+              throw new Error(`Unexpected HTTP ${statusCode} for range #${range.id}.`);
+            }
+            if (body.length < range.size) {
+              throw new Error(`Incomplete range #${range.id}: expected ${range.size} bytes, got ${body.length}.`);
+            }
+
+            if (batchAbort.signal.aborted) return;
+            const slice = body.length > range.size ? body.subarray(0, range.size) : body;
+
+            if (!range.completed) {
+              range.completed = true;
+              activeRanges.delete(range.id);
+              readyChunks.set(range.start, slice);
+              bufferedBytes += slice.length;
+              if (claimed.hedged) {
+                job.downloadedBytes = Math.min(job.totalBytes, job.downloadedBytes + slice.length);
+              }
+              job.completedBlocksExact = Math.min(
+                job.totalBlocksExact,
+                job.completedBlocksExact + Math.max(1, Math.round(range.size / job.blockSize))
+              );
+              worker.blocksCompleted += 1;
+
+              for (const c of range.controllers) {
+                if (c !== rangeAbort) c.abort();
+              }
+              void pumpFlush();
+            }
+            success = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (range.completed) {
+              success = true;
+              break;
+            }
+            if (!claimed.hedged && streamedBytes > 0) {
+              job.downloadedBytes = Math.max(0, job.downloadedBytes - streamedBytes);
+            }
+            if (batchAbort.signal.aborted) break;
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+          } finally {
+            range.controllers.delete(rangeAbort);
+            batchAbort.signal.removeEventListener('abort', onAbort);
+          }
+        }
+
+        if (batchAbort.signal.aborted) return;
+
+        if (!success && !range.completed) {
+          syncVisualRange(range.start, range.end, 'error', worker.id);
+          worker.status = 'error';
+          batchAbort.abort();
+          notifyWaiters();
+          throw lastErr instanceof Error ? lastErr : new Error(`Range #${range.id} failed after retries.`);
+        }
+      }
+    };
+
+    try {
+      await Promise.all(job.workers.map((w) => runWorker(w)));
+      await pumpFlush();
+    } finally {
+      readyChunks.clear();
+      batchAbort.abort();
+      notifyWaiters();
+      signal.removeEventListener('abort', onParentSignal);
+    }
+  }
+
+  private async executeDirectSingleHttpStream(
+    job: InternalJob,
+    res: http.ServerResponse,
+    signal: AbortSignal
+  ): Promise<void> {
+    const targetUrl = job.activeUrl || job.webSeeds[0];
+    if (!targetUrl) throw new Error('No active upstream URL.');
+    const worker = job.workers[0];
+    worker.status = 'fetching';
+    worker.windowStart = Date.now();
+    worker.windowBytes = 0;
+
+    const { res: upstream } = await requestWithSafeRedirects(targetUrl, 'GET', {}, signal);
+    const status = upstream.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      upstream.resume();
+      throw new Error(`Upstream returned HTTP ${status}.`);
+    }
+
+    let offset = 0;
+    for await (const rawChunk of upstream) {
+      if (signal.aborted || res.destroyed) {
+        upstream.destroy();
+        throw new Error('Aborted');
+      }
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (!res.write(chunk)) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            res.off('drain', done);
+            res.off('close', done);
+            signal.removeEventListener('abort', done);
+            resolve();
+          };
+          res.once('drain', done);
+          res.once('close', done);
+          signal.addEventListener('abort', done, { once: true });
+        });
+      }
+      offset += chunk.length;
+      job.downloadedBytes = job.totalBytes > 0 ? Math.min(job.totalBytes, offset) : offset;
+      worker.bytesTransferred += chunk.length;
+      worker.windowBytes += chunk.length;
+      for (const b of job.blocks) {
+        if (b.end < offset) {
+          b.status = 'completed';
+          b.bytesDone = b.size;
+        } else if (b.start < offset) {
+          b.status = 'active';
+          b.bytesDone = offset - b.start;
+        }
+      }
+    }
+
+    for (const b of job.blocks) {
+      b.status = 'completed';
+      b.bytesDone = b.size;
+    }
+    job.completedBlocksExact = job.totalBlocksExact;
   }
 
   async attachWebSeed(id: string, mirrorInput: string): Promise<DownloadJobView | null> {
@@ -2462,34 +3359,64 @@ export class DownloadEngine extends EventEmitter {
 
   getJobDownloadFile(id: string): { path: string; name: string; size: number } | null {
     const job = this.jobs.get(id);
-    if (!job || (job.status !== 'completed' && job.status !== 'cache_hit') || !job.finalPath) {
+    if (!job || (job.status !== 'completed' && job.status !== 'cache_hit')) {
       return null;
     }
+    const exportDirs = USER_DOWNLOADS_SUBDIR ? [DOWNLOADS_DIR, USER_DOWNLOADS_SUBDIR] : [DOWNLOADS_DIR];
     if (job.files.length > 1) {
-      const firstReady = job.files.find((_f, idx) =>
-        fs.existsSync(resolveConfinedCachePath(CACHE_DIR, `${job.cacheKey}_f${idx}`, '.bin'))
-      );
-      if (!firstReady) return null;
-      const idx = job.files.indexOf(firstReady);
-      const p = resolveConfinedCachePath(CACHE_DIR, `${job.cacheKey}_f${idx}`, '.bin');
-      return { path: p, name: path.basename(firstReady.path), size: firstReady.length };
+      const folderName = sanitizeDownloadFilename(job.name);
+      for (let idx = 0; idx < job.files.length; idx++) {
+        const f = job.files[idx];
+        const cachePath = resolveConfinedCachePath(CACHE_DIR, `${job.cacheKey}_f${idx}`, '.bin');
+        if (fs.existsSync(cachePath)) {
+          return { path: cachePath, name: path.basename(f.path), size: f.length };
+        }
+        for (const baseDir of exportDirs) {
+          try {
+            const dlPath = resolveConfinedRelativePath(baseDir, `${folderName}/${f.path}`);
+            if (fs.existsSync(dlPath)) {
+              return { path: dlPath, name: path.basename(f.path), size: f.length };
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      return null;
     }
-    if (!fs.existsSync(job.finalPath)) return null;
-    return { path: job.finalPath, name: job.name, size: job.totalBytes };
+    if (job.finalPath && fs.existsSync(job.finalPath)) {
+      return { path: job.finalPath, name: job.name, size: job.totalBytes };
+    }
+    for (const baseDir of exportDirs) {
+      try {
+        const dlPath = resolveConfinedRelativePath(baseDir, sanitizeDownloadFilename(job.name));
+        if (fs.existsSync(dlPath)) {
+          return { path: dlPath, name: job.name, size: fs.statSync(dlPath).size };
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return null;
   }
 
   getJobTarEntries(id: string): { archiveName: string; files: Array<{ archivePath: string; diskPath: string; size: number }> } | null {
     const job = this.jobs.get(id);
     if (!job) return null;
 
+    const exportDirs = USER_DOWNLOADS_SUBDIR ? [DOWNLOADS_DIR, USER_DOWNLOADS_SUBDIR] : [DOWNLOADS_DIR];
     const files: Array<{ archivePath: string; diskPath: string; size: number }> = [];
-    if (job.files.length === 1 && job.finalPath && fs.existsSync(job.finalPath)) {
-      files.push({
-        archivePath: job.files[0].path,
-        diskPath: job.finalPath,
-        size: job.files[0].length,
-      });
+    if (job.files.length === 1) {
+      const single = this.getJobDownloadFile(id);
+      if (single) {
+        files.push({
+          archivePath: job.files[0].path,
+          diskPath: single.path,
+          size: job.files[0].length || single.size,
+        });
+      }
     } else {
+      const folderName = sanitizeDownloadFilename(job.name);
       for (let i = 0; i < job.files.length; i++) {
         const f = job.files[i];
         if (f.selected === false) continue;
@@ -2500,6 +3427,22 @@ export class DownloadEngine extends EventEmitter {
             diskPath: p,
             size: fs.statSync(p).size,
           });
+          continue;
+        }
+        for (const baseDir of exportDirs) {
+          try {
+            const dlPath = resolveConfinedRelativePath(baseDir, `${folderName}/${f.path}`);
+            if (fs.existsSync(dlPath)) {
+              files.push({
+                archivePath: f.path,
+                diskPath: dlPath,
+                size: fs.statSync(dlPath).size,
+              });
+              break;
+            }
+          } catch {
+            // Ignore
+          }
         }
       }
     }
@@ -2512,12 +3455,27 @@ export class DownloadEngine extends EventEmitter {
     const job = this.jobs.get(id);
     if (!job || fileIndex < 0 || fileIndex >= job.files.length) return null;
     const f = job.files[fileIndex];
-    if (job.files.length === 1 && job.finalPath && fs.existsSync(job.finalPath)) {
-      return { path: job.finalPath, name: path.basename(f.path), size: f.length };
+    if (job.files.length === 1) {
+      const single = this.getJobDownloadFile(id);
+      if (single) return { path: single.path, name: path.basename(f.path), size: f.length || single.size };
     }
     const p = resolveConfinedCachePath(CACHE_DIR, `${job.cacheKey}_f${fileIndex}`, '.bin');
-    if (!fs.existsSync(p)) return null;
-    return { path: p, name: path.basename(f.path), size: f.length };
+    if (fs.existsSync(p)) {
+      return { path: p, name: path.basename(f.path), size: f.length };
+    }
+    const exportDirs = USER_DOWNLOADS_SUBDIR ? [DOWNLOADS_DIR, USER_DOWNLOADS_SUBDIR] : [DOWNLOADS_DIR];
+    const folderName = sanitizeDownloadFilename(job.name);
+    for (const baseDir of exportDirs) {
+      try {
+        const dlPath = resolveConfinedRelativePath(baseDir, `${folderName}/${f.path}`);
+        if (fs.existsSync(dlPath)) {
+          return { path: dlPath, name: path.basename(f.path), size: f.length };
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return null;
   }
 
   getCacheDownloadFile(key: string): { path: string; name: string; size: number } | null {
@@ -2579,6 +3537,24 @@ export class DownloadEngine extends EventEmitter {
       try {
         const p = resolveConfinedCachePath(CACHE_DIR, entry.key, '.bin');
         await fsp.unlink(p);
+      } catch {
+        // Ignore
+      }
+    }
+    if (CLOUD_CONTAINER_SAFE_BYTES !== null) {
+      const activeKeys = new Set(
+        Array.from(this.jobs.values())
+          .filter((j) => j.status === 'downloading' || j.status === 'probing' || j.status === 'verifying')
+          .map((j) => j.cacheKey)
+      );
+      try {
+        for (const f of await fsp.readdir(CACHE_DIR)) {
+          if (f === 'index.json' || f === 'jobs.json') continue;
+          const isProtected = Array.from(activeKeys).some((k) => f.startsWith(k));
+          if (!isProtected) {
+            await fsp.rm(path.join(CACHE_DIR, f), { recursive: true, force: true }).catch(() => {});
+          }
+        }
       } catch {
         // Ignore
       }

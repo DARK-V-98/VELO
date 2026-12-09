@@ -131,3 +131,25 @@ export function sanitizeDownloadFilename(name: string): string {
   const base = path.basename(name || 'download.bin').replace(/[\r\n"\\/:*?<>|]+/g, '_').trim();
   return base || 'download.bin';
 }
+
+/**
+ * Resolves a relative file or multi-file torrent path strictly inside baseDir,
+ * stripping traversal segments and OS-unsafe filename characters.
+ */
+export function resolveConfinedRelativePath(baseDir: string, relPath: string): string {
+  const segments = (relPath || 'download.bin')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.replace(/[\r\n\0"<>:|?*]+/g, '_').trim())
+    .filter((s) => s && s !== '.' && s !== '..');
+  if (segments.length === 0) {
+    segments.push('download.bin');
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, ...segments);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    throw new Error('Resolved download path escapes destination boundary.');
+  }
+  return resolvedTarget;
+}
+
